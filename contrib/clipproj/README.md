@@ -61,9 +61,10 @@ patch -p1 -d ~/ComfyUI/custom_nodes/ComfyUI-ClipProj < clipproj_nodes.patch
 
 ## Limits
 
-- 768p still needs its own conditioning file (`h3_encode.py --width 768 --height 1344
-  --length 124`); the 480p `[1699,5120]` tensor does not match the 768p `[3550,5120]`
-  request.
+- 720p/768p has not been exercised end to end. The MCP graph now computes conditioning at
+  the requested width and height (so no precomputed file is needed), but tag alignment and
+  VRAM/RAM peaks for the 8-step 768x1344 preset still need a test. The earlier precomputed
+  480p file `[1699,5120]` cannot be injected into a 768p request (`[3550,5120]`).
 - `/tmp/tela_external_conditioning_*.safetensors` files are not deleted automatically yet.
 - Reverting `clipproj_nodes.patch` restores the previous native tokenization; do it together
   with the mcp-comfy and tela node reverts if a full native fallback is wanted.
