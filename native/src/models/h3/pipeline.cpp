@@ -702,8 +702,14 @@ class H3Pipeline final : public engine::Pipeline {
 
     {
       perf::Range nvtx_encode("encode");
+      const auto apply_external = [&] {
+        if (options_.external_conditioning.empty()) return;
+        engine::request::apply_external_conditioning(s.request, options_.external_conditioning);
+        log("conditioning", "external text override " + parse::utf8_from_path(options_.external_conditioning));
+      };
       if (s.eff.request) {
         s.request = engine::request::read(s.eff.request);
+        apply_external();
         s.request.spectral = options_.spectral;
         model::coarse::check_request(s.request);
         s.name = parse::utf8_from_path(parse::path_from_utf8(s.eff.request).parent_path().filename());
@@ -717,6 +723,7 @@ class H3Pipeline final : public engine::Pipeline {
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        apply_external();
         if (!options_.save_request.empty()) {
           if (s.wplan.is_windowed())
             throw engine::ValidationError(

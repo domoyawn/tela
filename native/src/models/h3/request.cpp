@@ -300,6 +300,53 @@ model::Request read(const std::filesystem::path& file) {
   return r;
 }
 
+void apply_external_conditioning(model::Request& r, const std::filesystem::path& file) {
+  const Safetensors tensors(file);
+  if (!tensors.has("conditioning") || !tensors.has("minimax_token_tags"))
+    throw std::runtime_error(file.string() + ": external conditioning needs 'conditioning' and 'minimax_token_tags'");
+  const TensorView& cond = tensors.at("conditioning");
+  const TensorView& tags = tensors.at("minimax_token_tags");
+  if (cond.dtype != Dtype::f32)
+    throw std::runtime_error(file.string() + ": 'conditioning' must be F32");
+  if (tags.dtype != Dtype::i64)
+    throw std::runtime_error(file.string() + ": 'minimax_token_tags' must be I64");
+  std::int64_t rows = 0, dim = 0;
+  if (cond.shape.size() == 3) {
+    if (cond.shape[0] != 1)
+      throw std::runtime_error(file.string() + ": 'conditioning' batch must be 1");
+    rows = cond.shape[1], dim = cond.shape[2];
+  } else if (cond.shape.size() == 2) {
+    rows = cond.shape[0], dim = cond.shape[1];
+  } else {
+    throw std::runtime_error(file.string() + ": 'conditioning' must be [1,N,5120] or [N,5120]");
+  }
+  const int expected_rows = int(r.text.size() / model::text_dim);
+  if (rows != expected_rows || dim != model::text_dim)
+    throw std::runtime_error(file.string() + ": 'conditioning' is [" + std::to_string(rows) + "," +
+                             std::to_string(dim) + "], expected [" + std::to_string(expected_rows) + "," +
+                             std::to_string(model::text_dim) + "] for this request");
+  if (tags.shape.size() != 1 || tags.shape[0] != rows)
+    throw std::runtime_error(file.string() + ": 'minimax_token_tags' must be [" + std::to_string(rows) + "]");
+  if (r.layout.tags.size() != std::size_t(rows))
+    throw std::runtime_error(file.string() + ": tag count " + std::to_string(rows) + " does not match the layout's " +
+                             std::to_string(r.layout.tags.size()));
+  if (tags.bytes != std::size_t(rows) * sizeof(std::int64_t))
+    throw std::runtime_error(file.string() + ": 'minimax_token_tags' payload size does not match its shape");
+  std::vector<std::int64_t> raw_tags(static_cast<std::size_t>(rows), std::int64_t{0});
+  if (tags.bytes > 0) std::memcpy(raw_tags.data(), tags.data, tags.bytes);
+  for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+    if (raw_tags[i] < 0 || raw_tags[i] > 255 || std::uint8_t(raw_tags[i]) != r.layout.tags[i])
+      throw std::runtime_error(file.string() + ": token tag mismatch at row " + std::to_string(i) +
+                               " (external " + std::to_string(raw_tags[i]) + " vs layout " +
+                               std::to_string(int(r.layout.tags[i])) + ")");
+  }
+  const std::vector<float> values = read_as<float>(tensors, "conditioning");
+  if (values.size() != std::size_t(rows) * std::size_t(model::text_dim))
+    throw std::runtime_error(file.string() + ": 'conditioning' payload size does not match its shape");
+  r.text.resize(values.size());
+  for (std::size_t i = 0; i < values.size(); ++i) r.text[i] = __float2bfloat16_rn(values[i]);
+}
+
 void write(const model::Request& r, const std::filesystem::path& file) {
   validate(r);
   const std::string_view sampler = parse::name_of(model::sampler_names, r.sampler);

@@ -90,6 +90,7 @@ struct Options : engine::Options {
   int stop_after_step = 0;
   bool stop_preview = false;
   std::filesystem::path save_request;
+  std::filesystem::path external_conditioning;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;

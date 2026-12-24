@@ -418,6 +418,11 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     if (!options.save_request.empty() &&
         ascii_lower(parse::utf8_from_path(options.save_request.extension())) != ".safetensors")
       fail(key, value, "must end in .safetensors");
+  } else if (key == "external-conditioning") {
+    set_opt_path(options.external_conditioning, key, value);
+    if (!options.external_conditioning.empty() &&
+        ascii_lower(parse::utf8_from_path(options.external_conditioning.extension())) != ".safetensors")
+      fail(key, value, "must end in .safetensors");
   } else if (key == "resume-step") {
     options.pack.resume_step = parse_nonneg_int(key, value);
   } else if (key == "plato-key") {
@@ -669,6 +674,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"stop-after-step", K::integer, H::deny, R::latent_only},
       {"stop-preview", K::flag, H::deny, R::latent_only},
       {"save-request", K::host_path, H::deny},
+      {"external-conditioning", K::host_path, H::allow},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
       {"window-frames", K::integer, H::allow},
