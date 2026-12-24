@@ -15,8 +15,15 @@ embedding payload is replaced.
 
 validates the shape and tags against the request layout, converts the F32 embeddings to
 BF16, and replaces `r.text`. It applies to both prompt/refs and `--request` paths and logs
-`conditioning external text override ...`. Tela's own 4B + PlatoKey pass still produces
-the request scaffold (layout, tags, reference VAE latents); its text is then discarded.
+`conditioning external text override ...`.
+
+In prompt/refs mode the external file now builds Tela's `engine::Prompt` directly
+(`request::read_external_prompt`: BF16 states + U8 tags, empty keep). Tela's own
+Qwen3-VL-4B + PlatoKey encoder is **not loaded**; its VAE reference encoding and DiT remain.
+The prompt cache is forced to miss in this mode so a stale PlatoKey prompt can never be
+reused. Unsupported combinations are rejected: context windowing, `--cfg > 1.0`,
+`--ref-tokens codec/pcrg`, and `--remake`. The log line is
+`external conditioning supplied; Tela text encoder and PlatoKey are not used`.
 
 ## ComfyUI / mcp-comfy patches
 
@@ -37,7 +44,10 @@ patch -p1 -d ~/ComfyUI/custom_nodes/ComfyUI-ClipProj < clipproj_nodes.patch
 - `tela_nodes.patch` adds the optional `conditioning` (CONDITIONING) and
   `external_conditioning` (path) inputs to `TelaVideoRender`, writes ComfyUI's conditioning
   to a Tela-contract safetensors file, and frees ComfyUI's cached models before submitting
-  the Tela job so the 4B encoder and Tela do not compete for host RAM / VRAM.
+  the Tela job so the 4B encoder and Tela do not compete for host RAM / VRAM. This free step
+  is still required: with Tela's auto VRAM budget and its idle host heap of about 21 GB,
+  keeping ComfyUI's 7.2 GB Qwen resident left only 3.56 GiB available against Tela's
+  3.90 GiB reserve, and the Tela job failed in `read_clip` before rendering.
 - `mcp_comfy_server.patch` builds the `CLIPLoader(qwen3vl_4b_int8_convrot) ->
   ClipProjApply(mmh3-4b-ClipProj-v3-mlp) -> MiniMaxH3ReferenceToVideo -> TelaVideoRender`
   graph when `MCP_LOCAL_H3_ENGINE=tela`. The MiniMax node receives the same trimmed prompt
@@ -50,7 +60,8 @@ patch -p1 -d ~/ComfyUI/custom_nodes/ComfyUI-ClipProj < clipproj_nodes.patch
 
 ## Verified configuration
 
-- RTX 3060 12 GB; Tela `--vram-budget 6gb`; ComfyUI runs the 4B encoder on the same host.
+- RTX 3060 12 GB; the first runs used Tela `--vram-budget 6gb`, the host now uses
+  `--vram-budget auto`; ComfyUI runs the 4B encoder on the same host.
 - 480x864, 124 frames (5.17 s), 4-step LoRA, seed 4245, 3 reference images.
 - `generate_video_ref` via mcp-comfy completed with `engine=tela`; the output is
   `mcp_tela_480p_4step.mp4` (h264 480x864 124f + AAC 32 kHz stereo).
@@ -58,6 +69,20 @@ patch -p1 -d ~/ComfyUI/custom_nodes/ComfyUI-ClipProj < clipproj_nodes.patch
   Mandarin instead of the 4B + PlatoKey baseline's English gibberish.
 - The CLI `--external-conditioning` result was bit-identical to the earlier
   `--request`-injection result (video and audio latent tensors, and final mp4 sha256).
+
+After the direct-prompt change, with the host's current `--vram-budget auto --start-free
+--idle-unload-seconds 60`:
+
+- CLI 480p/4-step/5s: no `text_encoder`/`plato_key` log lines; video/audio latents are
+  bit-identical to the earlier request-injection result. Comparing a Tela-own request with
+  an external-mode request for the same MCP prompt differs only in the `text` tensor;
+  everything else (layout, positions, segments, cond_video, noise, sigmas) is identical.
+- MCP `generate_video_ref` jobs completed in 160 s steady (201 s right after a cold service
+  start); Tela's render stage was 66.9 s with peak 10.79 GiB VRAM, versus 76.8 s and
+  5.33 GiB with the old 6 GB budget and Tela's own Qwen.
+- Host residency was measured and rejected: Tela's idle-unload frees VRAM but keeps about
+  21 GB host RSS, so ComfyUI Qwen and Tela DiT cannot stay resident on this 31 GB / 12 GB
+  machine. `_free_comfy_models()` and the 60 s Tela idle-unload stay in place.
 
 ## Limits
 

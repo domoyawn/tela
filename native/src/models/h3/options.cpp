@@ -1007,7 +1007,9 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, CodecPathScope scope) {
-  const bool need_text = (scope == CodecPathScope::full);
+  // External conditioning supplies the prompt states/tags, so Tela's text encoder and PlatoKey are
+  // never opened (and never reserved in the host/VRAM plan) in that mode.
+  const bool need_text = (scope == CodecPathScope::full) && o.external_conditioning.empty();
   const bool need_image_vae = (scope != CodecPathScope::refmod);
   return {
       .text_encoder = need_text ? o.text_encoder : std::filesystem::path{},

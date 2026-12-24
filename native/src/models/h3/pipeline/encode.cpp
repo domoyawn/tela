@@ -13,6 +13,7 @@
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
+#include "models/h3/request.h"
 
 #include <algorithm>
 #include <cmath>
@@ -202,6 +203,7 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
   return {
       .try_prompt_cache = [&opts, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g)
           -> std::optional<engine::Prompt> {
+        if (!opts.external_conditioning.empty()) return std::nullopt;
         if (!opts.is_cache) return std::nullopt;
         engine::Geometry pg = g;
         if (ctx.prompt_frames > 0)
@@ -211,12 +213,16 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
       },
       .prepare = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g, bool np, bool nsh,
                                                bool ng, bool ns, bool nkf) {
-        if (np) release_dit_pins_for_text(opts, model, codecs, ctx.stream);
+        // External conditioning supplies the prompt states/tags, so no text-encoder scratch,
+        // host prefault or DiT-pin release is needed for the prompt piece.
+        const bool need_text = np && opts.external_conditioning.empty();
+        if (need_text) release_dit_pins_for_text(opts, model, codecs, ctx.stream);
         int pf = 0;
         for (const engine::GuideGeometry& gg : g.guides)
           pf += (ctx.prompt_frames > 0) ? std::min(gg.frames, ctx.prompt_frames) : gg.frames;
-        const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, nkf);
-        const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
+        const std::size_t need = codecs.encode_scratch_bytes(g, need_text, nsh, ng, ns, nkf);
+        const std::size_t floor =
+            need_text ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
         ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream, std::max(need, floor),
                     std::size_t(512) << 20);
         codecs.start_prep(in, g, ng, ns);
@@ -224,6 +230,8 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
       .should_overlap = [&codecs] { return codecs.should_overlap_encode(); },
       .set_overlap = [&codecs](bool active) { codecs.set_encode_overlap(active); },
       .prompt = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g) {
+        if (!opts.external_conditioning.empty())
+          return engine::request::read_external_prompt(opts.external_conditioning);
         engine::Geometry pg = g;
         if (ctx.prompt_frames > 0)
           for (engine::GuideGeometry& gg : pg.guides) gg.frames = std::min(gg.frames, ctx.prompt_frames);
@@ -248,6 +256,9 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
 engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                  const RenderState& s, const EncodeContext& ctx, const char* prompt_text,
                                  int window_index = -1) {
+  if (!opts.external_conditioning.empty())
+    throw engine::ValidationError("external-conditioning: windowed rendering is not supported; use a single pass",
+                                  "window-frames");
   tela_inputs in = s.eff;
   in.prompt = prompt_text;
   engine::Geometry g = s.geometry;
@@ -271,6 +282,9 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   ConditioningResult cond;
   cond.has_guide = s.geometry.has_any_vae_guide();
   cond.is_pcrg = cond.has_guide && (opts.codec_opsd.mode == engine::RefTokensMode::pcrg);
+  if (!opts.external_conditioning.empty() && s.eff.cfg_scale > 1.0f)
+    throw engine::ValidationError(
+        "external-conditioning: --cfg > 1.0 needs a negative prompt from Tela's Qwen encoder; use --cfg 1.0", "cfg");
 
   const auto mark = Clock::now();
   if (!s.wplan.is_windowed() && cond.has_guide && opts.codec_opsd.is_enabled && !cond.is_pcrg) {
@@ -292,7 +306,11 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   const engine::Encoders encoders = make_encoders(opts, model, codecs, ctx);
   const engine::Cache::Result encoded =
       cache.refresh(s.eff, s.geometry, !opts.is_cache, ctx.keyframes,
-                    {ctx.prompt_frames, ctx.gazes != nullptr, ctx.capture_saliency}, &encoders);
+                    {.prompt_frames = ctx.prompt_frames,
+                     .use_gazes = ctx.gazes != nullptr,
+                     .capture_saliency = ctx.capture_saliency,
+                     .external_prompt = !opts.external_conditioning.empty()},
+                    &encoders);
   out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
   if (s.relay.fn) {
     s.relay.base.encode_ms = out.encode_ms;
@@ -687,6 +705,19 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
 }
 
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {
+  if (!opts.external_conditioning.empty()) {
+    if (opts.pack.is_remake)
+      throw engine::ValidationError(
+          "external-conditioning: --remake needs Tela's text encoder; use a normal ref2v render", "remake");
+    if (opts.codec_opsd.mode != engine::RefTokensMode::full)
+      throw engine::ValidationError(
+          "external-conditioning: only --ref-tokens full is supported (codec/pcrg need Tela's prompt saliency)",
+          "ref-tokens");
+    if (s.eff.cfg_scale > 1.0f)
+      throw engine::ValidationError(
+          "external-conditioning: --cfg > 1.0 needs a negative prompt from Tela's Qwen encoder; use --cfg 1.0",
+          "cfg");
+  }
   if (!opts.first_frame.empty()) {
     engine::check_file(opts.first_frame, "first_frame");
     s.first_frame_pic = engine::read_picture(opts.first_frame);
@@ -829,6 +860,11 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
   s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
                             !opts.dwd_adapter.empty() && !s.two_stage.active);
+  if (!opts.external_conditioning.empty() && s.wplan.is_windowed())
+    throw engine::ValidationError(
+        "external-conditioning: windowed rendering is not supported; use a single pass (lower --frames/--size or "
+        "raise --vram-budget)",
+        "window-frames");
   if (opts.spectral.active()) {
     if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,

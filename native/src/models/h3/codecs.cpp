@@ -447,6 +447,8 @@ struct Codecs::Impl {
   }
 
   text_encoder::Encoder& ensure_text() {
+    if (paths.text_encoder.empty())
+      throw std::runtime_error("codecs: no text encoder is configured; external conditioning skips Tela's text encoder");
     return ensure_slot(text, [&] {
       return open_text(vram_budget.load(std::memory_order_acquire), peer_host_need.load(std::memory_order_acquire),
                        can_preload());
@@ -532,7 +534,7 @@ struct Codecs::Impl {
       return !p.empty() && fs::exists(p, ec) && !ec;
     };
     StagedCodecs s;
-    if (!has_text) s.text = open_text(budget, peer, true);
+    if (!has_text && !paths.text_encoder.empty()) s.text = open_text(budget, peer, true);
     if (paths.is_image_model) {
       if (exists(paths.image_vae)) {
         if (!has_idec)

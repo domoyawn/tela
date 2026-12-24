@@ -33,6 +33,7 @@ struct PromptCacheKey {
   int prompt_frames = 0;
   bool use_gazes = false;
   bool capture_saliency = false;
+  bool external_prompt = false;
 };
 
 class Cache {

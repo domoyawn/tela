@@ -104,7 +104,8 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
          a.tokenizer == b.tokenizer && a.is_vae_encode_int8 == b.is_vae_encode_int8 &&
          a.vae_decode_precision == b.vae_decode_precision && a.text_precision == b.text_precision &&
          a.vram_budget_bytes == b.vram_budget_bytes && a.ram_budget_bytes == b.ram_budget_bytes &&
-         a.spill_dir == b.spill_dir;
+         a.spill_dir == b.spill_dir &&
+         (a.external_conditioning.empty() == b.external_conditioning.empty());
 }
 
 plan::Settings effective_attention(const model::Options& options) {
@@ -136,7 +137,23 @@ std::string identity_of(const model::Options& o) {
           (o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0");
   }
   if (o.pack.is_remake) id += "|remake=1";
+  if (!o.external_conditioning.empty()) id += "|external=1";
   return id;
+}
+
+void check_external_conditioning_options(const model::Options& options) {
+  if (options.external_conditioning.empty()) return;
+  const auto fail = [](const char* flag, const char* why) {
+    throw engine::ValidationError(std::string("external-conditioning: ") + why, flag);
+  };
+  if (options.pack.is_remake)
+    fail("remake", "--remake needs Tela's text encoder; use a normal ref2v render with an external prompt");
+  if (options.codec_opsd.mode != engine::RefTokensMode::full)
+    fail("ref-tokens", "only --ref-tokens full is supported (codec/pcrg need Tela's prompt saliency)");
+  if (options.cfg_scale > 1.0f)
+    fail("cfg", "--cfg > 1.0 needs a negative prompt from Tela's Qwen encoder; use --cfg 1.0");
+  if (options.window_frames > 0)
+    fail("window-frames", "windowed rendering is not supported; use a single pass");
 }
 
 void check_control_compat(const model::Options& opts) {
@@ -194,7 +211,8 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
       throw engine::ValidationError(
           "preview: " + parse::utf8_from_path(opts.preview_vae.path) + " is not a valid TAEH3 checkpoint", "preview");
   }
-  if (!opts.plato_key.empty()) engine::check_file(opts.plato_key, "PlatoKey");
+  if (!opts.plato_key.empty() && opts.external_conditioning.empty())
+    engine::check_file(opts.plato_key, "PlatoKey");
   check_control_options(opts, check_render_inputs);
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
@@ -247,6 +265,7 @@ void build_default_knots(model::Options& options, const char* head_source = null
 model::Options resolve_options(model::Options options, bool query_gpu = true, bool emit_log = true,
                                bool allow_preview_download = false) {
   engine::apply_env_defaults(options);
+  check_external_conditioning_options(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
   const bool has_fp4 = query_gpu ? gpu::has_fp4_device(options.device) : false;
   if (options.checkpoint.empty() && !options.pack.is_remake)
@@ -256,11 +275,16 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint", true, emit_log);
-  model::resolve_text_encoder(options, roots, has_fp4, emit_log);
-  if (!options.plato_key.empty())
-    options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key", true, emit_log);
+  const bool external_prompt = !options.external_conditioning.empty();
+  if (!external_prompt) {
+    model::resolve_text_encoder(options, roots, has_fp4, emit_log);
+    if (!options.plato_key.empty())
+      options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key", true, emit_log);
+  } else if (emit_log) {
+    log("conditioning", "external conditioning supplied; Tela text encoder and PlatoKey are not used");
+  }
   model::resolve_vae_paths(options, roots, true, emit_log, allow_preview_download);
-  if (!options.tokenizer.empty())
+  if (!external_prompt && !options.tokenizer.empty())
     options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer", true, emit_log);
   if (!options.dwd_adapter.empty()) {
     static constexpr std::string_view k_dwd_folders[2] = {"diffusion_models", "loras"};
@@ -1034,7 +1058,7 @@ class H3Pipeline final : public engine::Pipeline {
     const model::W4A4LoadOptions w4a4_opts =
         prepare_dit_load_opts(next, stage.next_profile, stage.next_gpu_name, overlay, stream, fn, ctx);
     reset_for_weight_reload(plan, stage, stream, weights_released);
-    if (!codecs_) start_text_prefault(next.text_encoder, next.device);
+    if (!codecs_ && next.external_conditioning.empty()) start_text_prefault(next.text_encoder, next.device);
     load_dit_and_controlnet(next, *stage.lora_stack, next_eff, w4a4_opts, 0, false, stream);
   }
 

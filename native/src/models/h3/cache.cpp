@@ -148,7 +148,9 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
       if (audios_in[i].pcm != nullptr && g.standalone_audios[i].cut > 0) ++sa_count;
   const std::uint8_t use_gazes = pk.use_gazes ? 1 : 0;
   const std::uint8_t capture_sal = pk.capture_saliency ? 1 : 0;
+  const std::uint8_t external_prompt = pk.external_prompt ? 1 : 0;
   pr.update_val(sa_count).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
+  pr.update_val(external_prompt);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
   else pr.update_val(pk.use_gazes ? wanted[sheet] : sheet_content)
          .update_val(pk.use_gazes ? wanted[guide] : guide_content)
@@ -288,6 +290,9 @@ Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_b
     wanted = compute_piece_digests(in, g, pics, guides_in, audios_in, kf, pk);
     for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
+  // An external conditioning file can change while the prompt string stays the same; never reuse a
+  // cached prompt in that mode (the VAE pieces are still cacheable).
+  if (pk.external_prompt) cached[prompt] = false;
 
   double prompt_cache_ms = 0.0;
   if (!cached[prompt] && !is_bypass && enc.try_prompt_cache) {
