@@ -1,0 +1,38 @@
+--- a/clipproj_nodes.py
++++ b/clipproj_nodes.py
+@@ -157,16 +157,35 @@
+     if name is not None and hasattr(tk, name):
+         sub = getattr(tk, name)
+         if hasattr(sub, "tokenizer"):
++            _ensure_h3_added_tokens(sub.tokenizer)
+             return sub.tokenizer
+     for attr in dir(tk):
+         if attr.startswith("_"):
+             continue
+         sub = getattr(tk, attr, None)
+         if hasattr(sub, "tokenizer"):
++            _ensure_h3_added_tokens(sub.tokenizer)
+             return sub.tokenizer
+     raise RuntimeError("No tokenizer found in the provided CLIP")
+ 
+ 
++def _ensure_h3_added_tokens(tok):
++    """Register H3's dialogue/caption markers that a 4B Qwen3-VL tokenizer lacks.
++
++    The 4B checkpoint loads the generic Qwen3-VL tokenizer, which splits <d>/</d>
++    into ordinary pieces. H3's 32B tokenizer and Tela treat them as single added
++    tokens, so without this the same prompt can tokenise to a different length.
++    """
++    try:
++        if "<d>" in getattr(tok, "added_tokens_encoder", {}):
++            return
++        from comfy.text_encoders.minimax import MINIMAX_EXTRA_TOKENS
++
++        tok.add_special_tokens({"additional_special_tokens": list(MINIMAX_EXTRA_TOKENS)})
++    except Exception:
++        pass
++
++
+ def tags_from_embeds_info(seq_len, embeds_info):
+     """Tag vision positions 0 and text 1, the way MiniMax H3 does.
+ 

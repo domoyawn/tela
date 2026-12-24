@@ -1,0 +1,83 @@
+--- a/tela_nodes.py
++++ b/tela_nodes.py
+@@ -291,6 +291,48 @@
+             payload.setdefault("options", []).extend(extra_opts)
+ 
+ 
++def _save_external_conditioning(conditioning):
++    """Save a ComfyUI CONDITIONING to the safetensors contract Tela reads."""
++    import torch
++    import safetensors.torch
++
++    if not conditioning or len(conditioning) != 1:
++        raise ValueError("Tela external conditioning must contain exactly one conditioning entry")
++    cond, options = conditioning[0]
++    tags = options.get("minimax_token_tags") if isinstance(options, dict) else None
++    if not isinstance(cond, torch.Tensor) or not isinstance(tags, torch.Tensor):
++        raise ValueError("Tela external conditioning needs a tensor and minimax_token_tags")
++    if cond.ndim == 2:
++        cond = cond.unsqueeze(0)
++    if cond.ndim != 3 or cond.shape[0] != 1:
++        raise ValueError(f"Tela external conditioning must be [1,N,5120], got {tuple(cond.shape)}")
++    if tags.ndim != 1 or tags.shape[0] != cond.shape[1]:
++        raise ValueError(f"Tela external conditioning tags {tuple(tags.shape)} do not match {tuple(cond.shape)}")
++    path = os.path.join(tempfile.gettempdir(), f"tela_external_conditioning_{os.getpid()}_{time.time_ns()}.safetensors")
++    safetensors.torch.save_file(
++        {
++            "conditioning": cond.detach().to("cpu", dtype=torch.float32).contiguous(),
++            "minimax_token_tags": tags.detach().to("cpu", dtype=torch.int64).contiguous(),
++        },
++        path,
++    )
++    return path
++
++
++def _free_comfy_models():
++    """Drop ComfyUI's cached models so Tela's server has the VRAM and host RAM to render."""
++    try:
++        import gc
++        import comfy.model_management as mm
++
++        mm.unload_all_models()
++        mm.cleanup_models()
++        mm.soft_empty_cache(force=True)
++        gc.collect()
++    except Exception:
++        pass
++
++
+ class TelaServerConfig:
+     @classmethod
+     def INPUT_TYPES(cls):
+@@ -671,6 +713,8 @@
+                 "crf": ("INT", {"default": -1, "min": -1, "max": 51}),
+                 "pix_fmt": (["", "yuv420p", "yuv444p"], {"default": ""}),
+                 "decode_tensors": ("BOOLEAN", {"default": False}),
++                "conditioning": ("CONDITIONING",),
++                "external_conditioning": ("STRING", {"default": "", "multiline": False}),
+             },
+         }
+ 
+@@ -713,6 +757,8 @@
+         crf=-1,
+         pix_fmt="",
+         decode_tensors=False,
++        conditioning=None,
++        external_conditioning="",
+     ):
+         _ = quant
+         base, eff_model, api_key = _resolve_server(server, server_url, model.strip())
+@@ -755,6 +801,13 @@
+             payload["pix-fmt"] = pix_fmt.strip()
+ 
+         _apply_common_bundles(payload, refs=refs, inpaint=inpaint, advanced=advanced)
++        ext_path = external_conditioning.strip()
++        if conditioning is not None:
++            ext_path = _save_external_conditioning(conditioning)
++        if ext_path:
++            payload.setdefault("options", []).append(f"external-conditioning={ext_path}")
++        if conditioning is not None:
++            _free_comfy_models()
+ 
+         pbar = None
+         try:
