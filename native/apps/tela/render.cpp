@@ -532,17 +532,15 @@ void run_request(const RenderCli& cli) {
   const tela_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), cli.preview_scale, detach, had_preview);
   tela_output_spec spec{};
   tela_get_output_spec(engine.handle, &spec);
-  const std::vector<std::int64_t> shape = {
-      spec.latent_c > 0 ? spec.latent_c : 24,
-      spec.latent_t > 0 ? spec.latent_t : scalar("video_t"),
-      spec.latent_h > 0 ? spec.latent_h : scalar("video_h"),
-      spec.latent_w > 0 ? spec.latent_w : scalar("video_w"),
-  };
-  const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent),
-                          out.latent_floats * sizeof(float)};
-  std::vector<std::pair<std::string, std::string>> meta;
-  if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", spec_to_json(cli.spec).dump());
-  write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
+  if (spec.latent_c <= 0) spec.latent_c = 24;
+  if (spec.latent_t <= 0) spec.latent_t = scalar("video_t");
+  if (spec.latent_h <= 0) spec.latent_h = scalar("video_h");
+  if (spec.latent_w <= 0) spec.latent_w = scalar("video_w");
+  // Request sampling produces video and audio latents; write the same AV latent
+  // container as --decode=off so `tela decode` can turn it into an mp4 with sound.
+  const std::string embed_json =
+      cli.metadata == MetadataMode::embed ? spec_to_json(cli.spec).dump() : std::string{};
+  write_latent_output(engine.handle, out, spec, cli.output, embed_json);
   if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
 }
 
